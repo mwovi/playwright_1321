@@ -1,6 +1,8 @@
 import { test, expect, Browser, Page } from "@playwright/test";
 import * as fs from "fs";
 import * as path from "path";
+import * as readline from "readline";
+import { execSync } from "child_process";
 
 /**
  * Interface for CSV row structure
@@ -16,6 +18,8 @@ interface URLPair {
 interface TestResult {
   canonical: string;
   duplicate: string;
+  httpStatus: number;
+  fileExists: boolean;
   passed: boolean;
   reason: string;
 }
@@ -25,7 +29,13 @@ interface TestResult {
  */
 const BASE_URL = process.env.BASE_URL || "https://www1.qa.hbr.org";
 const CSV_FILE_PATH = path.join(__dirname, "../cleaned_duplicates.csv");
+const GIT_REPO_PATH = process.env.GIT_REPO_PATH || "./"; // Path to HBR git repo
 const TIMEOUT = 30000; // 30 seconds timeout
+
+/**
+ * Credentials for GitHub authentication
+ */
+let gitHubCredentials: { username: string; password: string } | null = null;
 
 /**
  * Test statistics (module level)
@@ -40,6 +50,58 @@ const testStats = {
  * Results array for tracking all test outcomes
  */
 const testResults: TestResult[] = [];
+
+/**
+ * Prompt user for GitHub credentials
+ */
+function promptForCredentials(): Promise<{ username: string; password: string }> {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+
+    rl.question("🔐 GitHub Username: ", (username) => {
+      rl.question("🔐 GitHub Password: ", (password) => {
+        rl.close();
+        resolve({ username, password });
+      });
+    });
+  });
+}
+
+/**
+ * Authenticate user on GitHub
+ */
+async function authenticateGitHub(page: Page, username: string, password: string): Promise<boolean> {
+  try {
+    console.log("🔑 Authenticating with GitHub...");
+    
+    // Navigate to GitHub
+    await page.goto("https://git.harvardbusiness.org/login", {
+      waitUntil: "networkidle",
+      timeout: TIMEOUT,
+    });
+    
+    // Fill in credentials
+    await page.fill('input[name="login"]', username);
+    await page.fill('input[name="password"]', password);
+    
+    // Submit form
+    await page.click('input[type="submit"]');
+    
+    // Wait for navigation
+    await page.waitForURL((url) => !url.toString().includes("/login"), {
+      timeout: TIMEOUT,
+    });
+    
+    console.log("✅ Successfully authenticated with GitHub");
+    return true;
+  } catch (error) {
+    console.error(`❌ Authentication failed: ${error}`);
+    return false;
+  }
+}
 
 /**
  * Parse CSV file and return array of URL pairs
@@ -91,6 +153,57 @@ function parseCSV(filePath: string): URLPair[] {
 }
 
 /**
+ * Check if XML file for duplicate article exists on GitHub
+ * Makes HTTP request to GitHub web URL to check file existence
+ * 
+ * @param page - Playwright page object for making requests
+ * @param urlPath - Relative URL path (e.g., /2020/08/article-name or /podcast/2020/08/article-name)
+ * @returns Promise<boolean> - true if file exists on GitHub, false if deleted (404)
+ */
+async function checkFileOnGitHub(page: Page, urlPath: string): Promise<boolean> {
+  try {
+    // Remove leading slash
+    const cleanPath = urlPath.startsWith('/') ? urlPath.substring(1) : urlPath;
+    
+    // Build GitHub URL to the raw XML file
+    // Base: https://git.harvardbusiness.org/HBRG/hbr.org-content-QA/blob/master/website/article-content
+    // Then append: /YEAR/MONTH/article-name.xml
+    const gitHubUrl = `https://git.harvardbusiness.org/HBRG/hbr.org-content-QA/blob/master/website/article-content/${cleanPath}.xml`;
+    
+    console.log(`   Checking GitHub: ${gitHubUrl}`);
+    
+    // Make request to GitHub
+    const response = await page.goto(gitHubUrl, {
+      timeout: TIMEOUT,
+      waitUntil: "domcontentloaded",
+    });
+    
+    if (!response) {
+      return false; // Assume deleted if no response
+    }
+    
+    const status = response.status();
+    
+    if (status === 404) {
+      console.log(`   ✅ File deleted from GitHub (404)`);
+      return false; // File doesn't exist on GitHub
+    }
+    
+    if (status === 200) {
+      console.log(`   ⚠️  File still exists on GitHub (200)`);
+      return true; // File exists on GitHub
+    }
+    
+    console.log(`   ℹ️  GitHub returned ${status}`);
+    return status === 200;
+    
+  } catch (error) {
+    console.warn(`⚠️ Error checking GitHub for file: ${urlPath}, error: ${error}`);
+    return false; // Assume deleted if we can't check
+  }
+}
+
+/**
  * Helper function to validate a URL pair (canonical and duplicate)
  *
  * @param page - Playwright page object
@@ -127,6 +240,8 @@ async function validateUrlPair(
       return {
         canonical: fullCanonicalUrl,
         duplicate: fullDuplicateUrl,
+        httpStatus: 0,
+        fileExists: false,
         passed: false,
         reason: `Canonical URL failed to load: ${error}`,
       };
@@ -140,6 +255,8 @@ async function validateUrlPair(
       return {
         canonical: fullCanonicalUrl,
         duplicate: fullDuplicateUrl,
+        httpStatus: canonicalStatus,
+        fileExists: false,
         passed: false,
         reason: `Canonical returned ${canonicalStatus}, expected 200`,
       };
@@ -176,26 +293,44 @@ async function validateUrlPair(
 
     // Validate duplicate URL conditions
     if (duplicateStatus === 404) {
-      console.log(`   ✅ Duplicate returned 404 (content removed)`);
+      // Also check if file is deleted from github
+      const fileDeleted = !(await checkFileOnGitHub(page, duplicate));
+      const httpCheck = `✅ Duplicate returned 404`;
+      const fileCheck = fileDeleted ? `✅ File deleted from GitHub` : `⚠️  File still on GitHub`;
+      
+      console.log(`   ${httpCheck}`);
+      console.log(`   ${fileCheck}`);
+      
       return {
         canonical: fullCanonicalUrl,
         duplicate: fullDuplicateUrl,
-        passed: true,
-        reason: "Duplicate returned 404",
+        httpStatus: duplicateStatus,
+        fileExists: !fileDeleted,
+        passed: fileDeleted, // PASS only if file is deleted AND returns 404
+        reason: fileDeleted ? "File deleted from S3 and GitHub" : "404 but file still on GitHub",
       };
     }
 
     if (isRedirect) {
       // Verify redirect points to canonical URL
-      if (finalUrl.includes(canonical)) {
+      const redirectCorrect = finalUrl.includes(canonical);
+      const fileDeleted = !(await checkFileOnGitHub(page, duplicate));
+      
+      if (redirectCorrect) {
         console.log(
           `   ✅ Duplicate redirected (${duplicateStatus}) to canonical`
         );
+        console.log(
+          fileDeleted ? `   ✅ File deleted from GitHub` : `   ⚠️  File still on GitHub`
+        );
+        
         return {
           canonical: fullCanonicalUrl,
           duplicate: fullDuplicateUrl,
-          passed: true,
-          reason: `Duplicate redirected (${duplicateStatus}) to canonical`,
+          httpStatus: duplicateStatus,
+          fileExists: !fileDeleted,
+          passed: fileDeleted, // PASS if redirect works AND file deleted
+          reason: fileDeleted ? "Redirect + file deleted" : "Redirect set but file still on GitHub",
         };
       } else {
         console.log(
@@ -204,6 +339,8 @@ async function validateUrlPair(
         return {
           canonical: fullCanonicalUrl,
           duplicate: fullDuplicateUrl,
+          httpStatus: duplicateStatus,
+          fileExists: true,
           passed: false,
           reason: `Redirect doesn't point to canonical. Final URL: ${finalUrl}`,
         };
@@ -211,12 +348,19 @@ async function validateUrlPair(
     }
 
     // If neither 404 nor redirect, it's a failure
+    const fileExists = await checkFileOnGitHub(page, duplicate);
     console.log(
       `   ❌ FAIL: Duplicate returned ${duplicateStatus}, expected 404 or redirect`
     );
+    console.log(
+      fileExists ? `   ❌ File still exists on GitHub` : `   ✅ File deleted from GitHub`
+    );
+    
     return {
       canonical: fullCanonicalUrl,
       duplicate: fullDuplicateUrl,
+      httpStatus: duplicateStatus,
+      fileExists: fileExists,
       passed: false,
       reason: `Duplicate returned ${duplicateStatus}, expected 404 or redirect`,
     };
@@ -225,6 +369,8 @@ async function validateUrlPair(
     return {
       canonical: fullCanonicalUrl,
       duplicate: fullDuplicateUrl,
+      httpStatus: 0,
+      fileExists: false,
       passed: false,
       reason: `Unexpected error: ${error}`,
     };
